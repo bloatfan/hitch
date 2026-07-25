@@ -630,10 +630,25 @@ function hitch_prompt_segment() {
 
 function hitch_precmd() {
   [[ -n "${POWERLEVEL9K_LEFT_PROMPT_ELEMENTS:-}" ]] && return
-  [[ -z "${HITCH_SESSION:-}" ]] && return
-  local hitch_prefix="%F{2}#${HITCH_SESSION}%f "
-  [[ "$PROMPT" == "${hitch_prefix}"* ]] && return
-  PROMPT="${hitch_prefix}${PROMPT}"
+
+  if [[ -n "${HITCH_SESSION:-}" ]]; then
+    # Add hitch prefix to PROMPT
+    local hitch_prefix="%F{2}#${HITCH_SESSION}%f "
+    [[ "$PROMPT" != "${hitch_prefix}"* ]] && PROMPT="${hitch_prefix}${PROMPT}"
+
+    # Set tmux pane title with hitch marker
+    if [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]]; then
+      tmux select-pane -t "$TMUX_PANE" -T "[hitch #${HITCH_SESSION}]"
+    fi
+  elif [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]]; then
+    # Unhitch: clear hitch marker from PROMPT and pane title
+    local cur_title
+    cur_title="$(tmux display -p -t "$TMUX_PANE" -F '#{pane_title}' 2>/dev/null)"
+    if [[ "$cur_title" == "[hitch #"* ]]; then
+      tmux select-pane -t "$TMUX_PANE" -T ""
+    fi
+    PROMPT="${PROMPT#\%F\{2\}\#*\%f }"
+  fi
 }
 
 if [[ -z "${HITCH_PROMPT_INSTALLED:-}" && -z "${POWERLEVEL9K_LEFT_PROMPT_ELEMENTS:-}" ]]; then
