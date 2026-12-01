@@ -65,6 +65,9 @@ const ACTIVE_OUTPUT_RETAIN_BYTES: u64 = 7 * 1024 * 1024;
 const SESSION_STARTUP_GRACE_SECS: u64 = 5;
 const UNIX_SOCKET_PATH_LIMIT: usize = 100;
 const EXIT_PARENT_CODE: i32 = 42;
+const ARCHIVE_DIR_NAME: &str = ".archive";
+const MAX_ARCHIVED_SESSIONS: usize = 20;
+const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 static WINCH_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct Packet {
@@ -331,6 +334,109 @@ fn stop_marker_path(id: &str) -> PathBuf {
     session_path(id).join("stopped")
 }
 
+fn lifecycle_path(id: &str) -> PathBuf {
+    session_path(id).join("lifecycle.log")
+}
+
+fn open_lifecycle(id: &str) -> Option<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(lifecycle_path(id))
+        .ok()
+}
+
+fn log_lifecycle(file: &mut Option<fs::File>, message: impl AsRef<str>) {
+    if let Some(file) = file {
+        let line = format!(
+            "{}\tpid={}\t{}\n",
+            now_epoch(),
+            process::id(),
+            message.as_ref()
+        );
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn archive_root() -> PathBuf {
+    sessions_dir().join(ARCHIVE_DIR_NAME)
+}
+
+fn archive_session_dir(dir: &Path) {
+    let root = archive_root();
+    if fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+    let stamp = now_epoch();
+    let mut attempt = 0;
+    let target = loop {
+        let candidate = if attempt == 0 {
+            root.join(format!("{name}-{stamp}"))
+        } else {
+            root.join(format!("{name}-{stamp}-{attempt}"))
+        };
+        if !candidate.exists() {
+            break candidate;
+        }
+        attempt += 1;
+    };
+    if fs::rename(dir, &target).is_ok() {
+        prune_archived_sessions(&root);
+    }
+}
+
+fn prune_archived_sessions(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut archived: Vec<(u64, PathBuf, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let size = dir_size(&path);
+            let modified = fs::metadata(&path)
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some((modified, path, size))
+        })
+        .collect();
+    archived.sort_by_key(|(modified, _, _)| *modified);
+    let mut keep = archived.len();
+    let mut total: u64 = archived.iter().map(|(_, _, size)| *size).sum();
+    for (_, path, size) in &archived {
+        if keep <= MAX_ARCHIVED_SESSIONS && total <= MAX_ARCHIVE_BYTES {
+            break;
+        }
+        let _ = fs::remove_dir_all(path);
+        keep -= 1;
+        total = total.saturating_sub(*size);
+    }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 pub(crate) fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -420,7 +526,7 @@ fn cmd_start() -> io::Result<()> {
     print_start_message(&record.id);
     maybe_refresh_update_cache();
     let status = attach_socket(&record.socket, &record.id, None)?;
-    let _ = fs::remove_dir_all(&dir);
+    archive_session_dir(&dir);
     process::exit(status);
 }
 
@@ -460,6 +566,17 @@ fn master_loop(
     listener.set_nonblocking(true)?;
     let (pty_fd, child_pid) = fork_shell(shell, record, initial_winsize)?;
     fs::write(&record.pid_file, format!("{child_pid}\n"))?;
+    let mut lifecycle = open_lifecycle(&record.id);
+    log_lifecycle(
+        &mut lifecycle,
+        format!(
+            "master started master_pid={} child_pid={} shell={} socket={}",
+            process::id(),
+            child_pid,
+            shell,
+            record.socket
+        ),
+    );
     let mut log = OpenOptions::new()
         .create(true)
         .read(true)
@@ -522,6 +639,10 @@ fn master_loop(
                         stream,
                         attached: false,
                     });
+                    log_lifecycle(
+                        &mut lifecycle,
+                        format!("client connected clients={}", clients.len()),
+                    );
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => return Err(err),
@@ -542,6 +663,10 @@ fn master_loop(
                 &mut commands,
                 &mut clients,
             )? {
+                log_lifecycle(
+                    &mut lifecycle,
+                    format!("pty closed: child shell {child_pid} exited"),
+                );
                 break;
             }
         }
@@ -553,19 +678,30 @@ fn master_loop(
                 match read_packet(&mut clients[i].stream) {
                     Ok(Some(packet)) if packet.typ == MSG_DETACH_SESSION => {
                         commands.refresh(pty_fd);
+                        log_lifecycle(&mut lifecycle, "detach-session requested (hitch off)");
                         let _ = fs::write(stop_marker_path(&record.id), "");
                         clients.clear();
                         continue;
                     }
                     Ok(Some(packet)) => {
+                        if packet.typ == MSG_ATTACH {
+                            log_lifecycle(&mut lifecycle, "client attached");
+                        } else if packet.typ == MSG_DETACH {
+                            log_lifecycle(&mut lifecycle, "client detached (Ctrl-\\)");
+                        }
                         handle_packet(pty_fd, &mut clients[i], packet, &mut commands)?
                     }
                     Ok(None) => {
+                        log_lifecycle(&mut lifecycle, "client disconnected");
                         clients.remove(i);
                         continue;
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => {
+                    Err(err) => {
+                        log_lifecycle(
+                            &mut lifecycle,
+                            format!("client disconnected after read error: {err}"),
+                        );
                         clients.remove(i);
                         continue;
                     }
@@ -578,12 +714,17 @@ fn master_loop(
         if attached {
             had_attached = true;
         } else if had_attached {
+            log_lifecycle(
+                &mut lifecycle,
+                format!("no attached clients: SIGTERM child shell {child_pid}"),
+            );
             let _ = unsafe { libc::kill(child_pid, libc::SIGTERM) };
             break;
         }
     }
 
     let _ = fs::remove_file(&record.socket);
+    log_lifecycle(&mut lifecycle, "master exiting: socket removed");
     Ok(())
 }
 
@@ -803,6 +944,11 @@ fn handle_packet(
 }
 
 fn attach_socket(socket: &str, session_id: &str, log_path: Option<&str>) -> io::Result<i32> {
+    let mut lifecycle = open_lifecycle(session_id);
+    log_lifecycle(
+        &mut lifecycle,
+        format!("attach client started pid={}", process::id()),
+    );
     let mut stream = UnixStream::connect(socket)?;
     let original = terminal_raw()?;
     let _restore = TermRestore(original);
@@ -848,9 +994,16 @@ fn attach_socket(socket: &str, session_id: &str, log_path: Option<&str>) -> io::
                 write_parent_cwd_sync(session_id);
                 if stop_marker_path(session_id).exists() {
                     let _ = fs::remove_file(stop_marker_path(session_id));
+                    log_lifecycle(&mut lifecycle, "attach client: stop marker found (hitch off)");
                     print_stop_message(session_id)?;
                     return Ok(0);
                 }
+                log_lifecycle(
+                    &mut lifecycle,
+                    format!(
+                        "attach client: socket EOF after shared shell ended, returning exit {EXIT_PARENT_CODE}"
+                    ),
+                );
                 return Ok(if log_path.is_some() {
                     0
                 } else {
@@ -864,11 +1017,16 @@ fn attach_socket(socket: &str, session_id: &str, log_path: Option<&str>) -> io::
             let len = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
             if len <= 0 {
                 write_parent_cwd_sync(session_id);
+                log_lifecycle(
+                    &mut lifecycle,
+                    "attach client: stdin EOF (terminal or pane closed?)",
+                );
                 return Ok(1);
             }
             if is_detach_key(buf[0]) {
                 send_packet(&mut stream, MSG_DETACH, &[])?;
                 write_parent_cwd_sync(session_id);
+                log_lifecycle(&mut lifecycle, "attach client: detach key (Ctrl-\\)");
                 print_stop_message(session_id)?;
                 return Ok(0);
             }
@@ -1362,6 +1520,9 @@ fn read_sessions() -> io::Result<Vec<SessionRecord>> {
         if !entry.file_type()?.is_dir() {
             continue;
         }
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         let path = entry.path().join("session.json");
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
@@ -1372,7 +1533,7 @@ fn read_sessions() -> io::Result<Vec<SessionRecord>> {
         if session_is_alive(&record) {
             records.push(record);
         } else {
-            let _ = fs::remove_dir_all(entry.path());
+            archive_session_dir(&entry.path());
         }
     }
     Ok(records)
@@ -1387,7 +1548,7 @@ pub(crate) fn find_session(id: Option<&str>) -> io::Result<SessionRecord> {
         if session_is_alive(&record) {
             return Ok(record);
         }
-        let _ = fs::remove_dir_all(session_path(id));
+        archive_session_dir(&session_path(id));
     }
     let matches = read_sessions()?
         .into_iter()
@@ -1504,7 +1665,11 @@ fn cmd_kill_session(id: Option<&str>) -> io::Result<()> {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
     }
-    let _ = fs::remove_dir_all(session_path(&session.id));
+    log_lifecycle(
+        &mut open_lifecycle(&session.id),
+        format!("kill-session requested by pid {}", process::id()),
+    );
+    archive_session_dir(&session_path(&session.id));
     Ok(())
 }
 
